@@ -3,49 +3,126 @@
 const PREFIX = "§b§l☁ BANK §8» §r";
 const ERR = PREFIX + "§c✖ ";
 const OK  = PREFIX + "§a✔ ";
+const TAG_COMPOUND = 10;
+
+const TAU_TICKS = 3 * 24 * 60 * 60 * 20;
+const SCALE     = 640;
+const SPREAD    = 0.05;
+const MIN_MULT  = 0.25;
+const MAX_MULT  = 4;
+const MAX_MARKET_TRADE = Math.floor(SCALE * Math.log((1 + SPREAD) / (1 - SPREAD)));
+
+function initServerPlayer(ctx){
+	let player = ctx.source.player;
+	if (!player) return {};
+
+	return { server: ctx.source.server, player: player };
+}
+
+function isDynamicPricing(server){
+	return server.persistentData.getBoolean("dynamic_pricing");
+}
+
+function setDynamicPricing(server, enabled){
+	server.persistentData.putBoolean("dynamic_pricing", enabled);
+}
+
+// market: { "itemId": { price, net, lastUpdate, buys, sells, priceCanChange }, ... }
+
+function newEntry(ex, key, price, canChange){
+	let entry = ex.getCompound(key);
+	entry.putInt("price", price);
+	entry.putBoolean("priceCanChange", !!canChange);
+	entry.putDouble("net", 0);
+	entry.putLong("lastUpdate", 0);
+	entry.putInt("buys", 0);
+	entry.putInt("sells", 0);
+	ex.put(key, entry);
+	return entry;
+}
 
 function getExchange(server){
 	const data = server.persistentData;
-	let ex = data.getCompound("exchange");
+	let ex = data.getCompound("market");
 
 	if (ex.isEmpty()) {
-		ex.putInt("minecraft:diamond", 100);
+		newEntry(ex, "minecraft:diamond", 100, false);
 	}
 
-	data.put("exchange", ex);
+	data.put("market", ex);
+
 	return ex;
 }
 
-function getRate(server, key){
+function getEntry(server, key){
 	let ex = getExchange(server);
-	if (!ex.contains(key)) return 0;
+	if (!ex.contains(key, TAG_COMPOUND)) return null;
 
-	return ex.getInt(key);
+	return ex.getCompound(key);
 }
 
-function setRate(server, key, newRate){
-	if (newRate <= 0) return 0;
-	let ex = getExchange(server);
+function setPrice(server, key, newPrice, canChange){
+	if (newPrice <= 0) return 0;
 
-	ex.putInt(key, newRate);
+	let entry = getEntry(server, key);
+	if (entry) {
+		entry.putInt("price", newPrice);
+		entry.putBoolean("priceCanChange", !!canChange);
+	}
+	else newEntry(getExchange(server), key, newPrice, canChange);
 
 	return 1;
 }
 
-function removeRate(server, key){
+function removePrice(server, key){
 	let ex = getExchange(server);
 	if (!ex.contains(key)) return 0;
-	
+
 	ex.remove(key);
 
 	return 1;
+}
+
+function gameTime(server){
+	return Number(server.overworld().getGameTime());
+}
+
+function decayedNet(entry, now){
+	let dt = Math.max(0, now - Number(entry.getLong("lastUpdate")));
+	return entry.getDouble("net") * Math.exp(-dt / TAU_TICKS);
+}
+
+function isMarketPriced(server, entry){
+	return isDynamicPricing(server) && entry.getBoolean("priceCanChange");
+}
+
+function unitPrice(server, entry, buying){
+	let base = entry.getInt("price");
+	if (!isMarketPriced(server, entry)) return base;
+
+	let mult = Math.min(MAX_MULT, Math.max(MIN_MULT, Math.exp(decayedNet(entry, gameTime(server)) / SCALE)));
+
+	return buying
+		? Math.max(1, Math.ceil(base * mult * (1 + SPREAD)))
+		: Math.max(1, Math.floor(base * mult * (1 - SPREAD)));
+}
+
+function recordTrade(server, entry, delta){
+	if (delta > 0) entry.putInt("buys", entry.getInt("buys") + delta);
+	else entry.putInt("sells", entry.getInt("sells") - delta);
+
+	if (!entry.getBoolean("priceCanChange")) return;
+
+	let now = gameTime(server);
+	entry.putDouble("net", decayedNet(entry, now) + delta);
+	entry.putLong("lastUpdate", now);
 }
 
 function reply(ctx, msg){
 	ctx.source.sendSystemMessage(Text.of(msg));
 }
 
-function addEntry(ctx, itemId, rate){
+function addEntry(ctx, itemId, price, canChange){
 	let server = ctx.source.server;
 
 	if (Item.of(itemId).isEmpty()) {
@@ -53,19 +130,19 @@ function addEntry(ctx, itemId, rate){
 		return 0;
 	}
 
-	if (!setRate(server, itemId, rate)) {
-		reply(ctx, `${ERR}Rate must be a positive number.`);
+	if (!setPrice(server, itemId, price, canChange)) {
+		reply(ctx, `${ERR}Price must be a positive number.`);
 		return 0;
 	}
 
-	reply(ctx, `${OK}Exchange set: §f${prettyName(itemId)} §7= §e${rate} §6CR`);
+	reply(ctx, `${OK}Exchange set: §f${prettyName(itemId)} §7= §e${price} §6CR §8(${canChange ? "market" : "fixed"})`);
 	return 1;
 }
 
 function removeEntry(ctx, itemId){
 	let server = ctx.source.server;
 
-	if (!removeRate(server, itemId)) {
+	if (!removePrice(server, itemId)) {
 		reply(ctx, `${ERR}Not in the exchange: §f${itemId}`);
 		return 0;
 	}
@@ -75,19 +152,26 @@ function removeEntry(ctx, itemId){
 }
 
 function listEntries(ctx){
-	const ex = getExchange(ctx.source.server);
+	const server = ctx.source.server;
+	const ex = getExchange(server);
+	const dynamic = isDynamicPricing(server);
 	let entries = []
 
 	ex.getAllKeys().forEach(key => {
 		let id = String(key);
-		entries.push({ id: id, rate: ex.getInt(id) });
+		let entry = ex.getCompound(id);
+		entries.push({ id: id, market: isMarketPriced(server, entry), sell: unitPrice(server, entry, false), buy: unitPrice(server, entry, true) });
 	})
 
-	entries.sort((a,b) => b.rate - a.rate);
+	entries.sort((a,b) => b.buy - a.buy);
 
-	reply(ctx, `${PREFIX}§7Exchange Rates §8(${entries.length})`);
+	let mode = dynamic ? "§adynamic" : "§7fixed";
+	reply(ctx, `${PREFIX}§7Exchange Prices §8(${entries.length}) §8[${mode}§8]`);
 	entries.forEach(e => {
-		reply(ctx, ` §8• §f${prettyName(e.id)} §7= §e${e.rate} §6CR §8(${e.id})`);
+		let prices = e.market
+			? `§7sell §e${e.sell} §7/ buy §e${e.buy} §6CR`
+			: `§7= §e${e.buy} §6CR`;
+		reply(ctx, ` §8• §f${prettyName(e.id)} ${prices} §8(${e.id})`);
 	});
 
 	return 1;
@@ -108,21 +192,19 @@ function setBalance(server, player, amount){
 }
 
 function showBalance(ctx){
-	let player = ctx.source.player;
+	const { server, player } = initServerPlayer(ctx);
 	if (!player) return 0;
-	let server = ctx.source.server;
 
 	player.tell(`${PREFIX}§7Balance: §e${getBalance(server, player)} §6CR`);
 	return 1;
 }
 
 function withdraw(ctx, itemId, amount){
-	let player = ctx.source.player;
+	const { server, player } = initServerPlayer(ctx);
 	if (!player) return 0;
-	let server = ctx.source.server;
 
-	let rate = getRate(server, itemId)
-	if (rate <= 0) {
+	let entry = getEntry(server, itemId);
+	if (!entry) {
 		player.tell(`${ERR}That item can't be redeemed for credits.`);
 		return 0;
 	}
@@ -130,9 +212,13 @@ function withdraw(ctx, itemId, amount){
 		player.tell(`${ERR}Max withdrawal is §f512 §cat a time §7(prevents lag).`);
 		return 0;
 	}
+	else if (isMarketPriced(server, entry) && amount > MAX_MARKET_TRADE) {
+		player.tell(`${ERR}Market-priced items: max §f${MAX_MARKET_TRADE} §cper withdrawal.`);
+		return 0;
+	}
 	else {
 		let balance = getBalance(server, player);
-		let cost = amount * rate;
+		let cost = unitPrice(server, entry, true) * amount;
 		let newBalance = balance - cost;
 
 		if (newBalance < 0 || amount <= 0) {
@@ -150,6 +236,8 @@ function withdraw(ctx, itemId, amount){
 				player.give(Item.of(itemId, amountGiven));
 				amount -= amountGiven;
 			}
+
+			recordTrade(server, entry, origAmount);
 
 			player.tell(`${OK}Withdrew §f${origAmount}x ${prettyName(itemId)} §7for §e${cost} §6CR`);
 			player.tell(`${PREFIX}§7New balance: §e${newBalance} §6CR`);
@@ -175,28 +263,30 @@ ServerEvents.commandRegistry(event => {
 	const swap = event.commands.literal("swap")
 		.executes(ctx => {
 
-			let player = ctx.source.player;
+			const { server, player } = initServerPlayer(ctx);
 			if (!player) return 0;
-			let server = ctx.source.server;
 
 			const heldItem = {
 				"id": String(player.mainHandItem.id),
 				"count": player.mainHandItem.count
 			}
 
-			let rate = getRate(server, heldItem.id);
-			if (rate <= 0) {
+			let entry = getEntry(server, heldItem.id);
+			if (!entry) {
 				player.tell(`${ERR}Hold a valid item to exchange.`);
 				return 0;
 			}
 			else {
+				let count = isMarketPriced(server, entry) ? Math.min(heldItem.count, MAX_MARKET_TRADE) : heldItem.count;
 				let balance = getBalance(server, player);
-				let newBalance = balance + (rate * heldItem.count);
+				let payout = unitPrice(server, entry, false) * count;
+				let newBalance = balance + payout;
 
-				player.mainHandItem.shrink(heldItem.count);
+				player.mainHandItem.shrink(count);
 				setBalance(server, player, newBalance);
+				recordTrade(server, entry, -count);
 
-				player.tell(`${OK}Deposited §f${heldItem.count}x ${prettyName(heldItem.id)} §7for §e${rate * heldItem.count} §6CR`);
+				player.tell(`${OK}Deposited §f${count}x ${prettyName(heldItem.id)} §7for §e${payout} §6CR`);
 				player.tell(`${PREFIX}§7New balance: §e${newBalance} §6CR`);
 			}
 
@@ -206,22 +296,26 @@ ServerEvents.commandRegistry(event => {
 			event.commands.literal("add")
 				.requires(src => src.hasPermission(2))
 				.then(
-					event.commands.argument("rate", event.arguments.INTEGER.create(event))
-						.executes(ctx => {
-							let player = ctx.source.player;
-							if (!player) {
-								reply(ctx, `${ERR}Console must specify an item ID.`);
-								return 0;
-							}
-
-							let itemId = String(player.mainHandItem.id);
-							let rate = event.arguments.INTEGER.getResult(ctx, "rate");
-
-							return addEntry(ctx, itemId, rate);
-						})
+					event.commands.argument("price", event.arguments.INTEGER.create(event))
 						.then(
-							event.commands.argument("item", event.arguments.RESOURCE_LOCATION.create(event))
-								.executes(ctx => addEntry(ctx, String(event.arguments.RESOURCE_LOCATION.getResult(ctx, "item")), event.arguments.INTEGER.getResult(ctx, "rate")))
+							event.commands.argument("priceCanChange", event.arguments.BOOLEAN.create(event))
+								.executes(ctx => {
+									let player = ctx.source.player;
+									if (!player) {
+										reply(ctx, `${ERR}Console must specify an item ID.`);
+										return 0;
+									}
+
+									let itemId = String(player.mainHandItem.id);
+									let price = event.arguments.INTEGER.getResult(ctx, "price");
+									let canChange = event.arguments.BOOLEAN.getResult(ctx, "priceCanChange");
+
+									return addEntry(ctx, itemId, price, canChange);
+								})
+								.then(
+									event.commands.argument("item", event.arguments.RESOURCE_LOCATION.create(event))
+										.executes(ctx => addEntry(ctx, String(event.arguments.RESOURCE_LOCATION.getResult(ctx, "item")), event.arguments.INTEGER.getResult(ctx, "price"), event.arguments.BOOLEAN.getResult(ctx, "priceCanChange")))
+								)
 						)
 				)
 		)
@@ -254,9 +348,8 @@ ServerEvents.commandRegistry(event => {
 				.then(
 					event.commands.argument("amount", event.arguments.INTEGER.create(event))
 						.executes(ctx => {
-							let player = ctx.source.player;
+							const { server, player } = initServerPlayer(ctx);
 							if (!player) return 0;
-							let server = ctx.source.server;
 
 							const target = event.arguments.PLAYER.getResult(ctx, "target");
 							const amount = event.arguments.INTEGER.getResult(ctx, "amount");
@@ -282,9 +375,27 @@ ServerEvents.commandRegistry(event => {
 		);
 	event.register(pay);
 
-	const bank = event.commands.literal("bank")
-		.executes(ctx => showBalance(ctx));
-	event.register(bank);
+	const cloudBank = event.commands.literal("cloudbank")
+		.executes(ctx => showBalance(ctx))
+		.then(
+			event.commands.literal("dynamicpricing")
+				.requires(src => src.hasPermission(2))
+				.executes(ctx => {
+					let on = isDynamicPricing(ctx.source.server);
+					reply(ctx, `${PREFIX}§7Dynamic pricing is ${on ? "§aON" : "§cOFF"}`);
+					return 1;
+				})
+				.then(
+					event.commands.argument("enabled", event.arguments.BOOLEAN.create(event))
+						.executes(ctx => {
+							let enabled = event.arguments.BOOLEAN.getResult(ctx, "enabled");
+							setDynamicPricing(ctx.source.server, enabled);
+							reply(ctx, `${OK}Dynamic pricing ${enabled ? "§aenabled" : "§cdisabled"}`);
+							return 1;
+						})
+				)
+		);
+	event.register(cloudBank);
 
 	const balance = event.commands.literal("balance")
 		.executes(ctx => showBalance(ctx));
