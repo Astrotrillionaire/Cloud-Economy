@@ -19,6 +19,10 @@ function initServerPlayer(ctx){
 	return { server: ctx.source.server, player: player };
 }
 
+function toBool(v){
+	return String(v) === "true";
+}
+
 function isDynamicPricing(server){
 	return server.persistentData.getBoolean("dynamic_pricing");
 }
@@ -308,13 +312,13 @@ ServerEvents.commandRegistry(event => {
 
 									let itemId = String(player.mainHandItem.id);
 									let price = event.arguments.INTEGER.getResult(ctx, "price");
-									let canChange = event.arguments.BOOLEAN.getResult(ctx, "priceCanChange");
+									let canChange = toBool(event.arguments.BOOLEAN.getResult(ctx, "priceCanChange"));
 
 									return addEntry(ctx, itemId, price, canChange);
 								})
 								.then(
 									event.commands.argument("item", event.arguments.RESOURCE_LOCATION.create(event))
-										.executes(ctx => addEntry(ctx, String(event.arguments.RESOURCE_LOCATION.getResult(ctx, "item")), event.arguments.INTEGER.getResult(ctx, "price"), event.arguments.BOOLEAN.getResult(ctx, "priceCanChange")))
+										.executes(ctx => addEntry(ctx, String(event.arguments.RESOURCE_LOCATION.getResult(ctx, "item")), event.arguments.INTEGER.getResult(ctx, "price"), toBool(event.arguments.BOOLEAN.getResult(ctx, "priceCanChange"))))
 								)
 						)
 				)
@@ -388,9 +392,25 @@ ServerEvents.commandRegistry(event => {
 				.then(
 					event.commands.argument("enabled", event.arguments.BOOLEAN.create(event))
 						.executes(ctx => {
-							let enabled = event.arguments.BOOLEAN.getResult(ctx, "enabled");
+							let enabled = toBool(event.arguments.BOOLEAN.getResult(ctx, "enabled"));
 							setDynamicPricing(ctx.source.server, enabled);
 							reply(ctx, `${OK}Dynamic pricing ${enabled ? "§aenabled" : "§cdisabled"}`);
+							return 1;
+						})
+				)
+		)
+		.then(
+			event.commands.literal("resetmarket")
+				.requires(src => src.hasPermission(2))
+				.executes(ctx => {
+					reply(ctx, `${ERR}This wipes every market item and its price history. Run §f/cloudbank resetmarket confirm §cto proceed.`);
+					return 0;
+				})
+				.then(
+					event.commands.literal("confirm")
+						.executes(ctx => {
+							ctx.source.server.persistentData.remove("market");
+							reply(ctx, `${OK}Market reset. It now holds only the default diamond.`);
 							return 1;
 						})
 				)
