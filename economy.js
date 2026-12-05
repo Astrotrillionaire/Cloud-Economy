@@ -88,7 +88,10 @@ function removePrice(server, key){
 }
 
 function gameTime(server){
-	return Number(server.overworld().getGameTime());
+	let level = server.overworld();
+	let t = level.gameTime;
+	if (t == null) t = level.levelData.gameTime;
+	return Number(t);
 }
 
 function decayedNet(entry, now){
